@@ -594,11 +594,26 @@ function reportMeta() {
     try { return JSON.parse(JSON.stringify(v)) } catch { return String(v) }
   }
 
-  const tool = (spec) => ctx.tools.register(defineTool({
-    ...spec,
-    output: spec.output || textOutput,
-    async execute(args, exec) { return safe(await spec.execute(args, exec)) },
-  }))
+  // ⭐ #206（2026-11-29）：热重载时 apply 会再跑一遍。
+  //    cordis 的 HMR 是「旧实例 dispose → 新实例 apply」，但工具注册表没被清时，
+  //    第二次 ctx.tools.register 同名工具直接抛 "tool ... is already registered"
+  //    ⇒ 整行 failed、所有 bili_* 工具下线，只能重启 DSH。
+  //    register() 返回的就是注销器 ⇒ 收起来挂到 ctx.effect 的清理里，dispose 时按序注销。
+  const toolDisposers = []
+  ctx.effect(() => () => {
+    for (const d of toolDisposers.splice(0)) {
+      try { d() } catch { /* 服务已经拆了就忽略 */ }
+    }
+  }, 'bili-duty: 注销工具')
+  const tool = (spec) => {
+    const registered = ctx.tools.register(defineTool({
+      ...spec,
+      output: spec.output || textOutput,
+      async execute(args, exec) { return safe(await spec.execute(args, exec)) },
+    }))
+    try { if (typeof registered === 'function') toolDisposers.push(registered) } catch { /* 忽略 */ }
+    return registered
+  }
 
   tool({
     name: 'bili_whoami',
@@ -2307,7 +2322,13 @@ function reportMeta() {
    */
   let installing = false
   const installLogFile = join(stateDir, 'install.log')
-  const appendInstall = (s) => { try { appendFileSync(installLogFile, s, 'utf8') } catch { /* 写不进去就算了 */ } }
+  // #206：以前调用方有的带 \n 有的不带，install.log 里出现过「…\bin\uv.exeuv 已就位：…」粘在一起
+  const appendInstall = (s) => {
+    try {
+      const t = String(s)
+      appendFileSync(installLogFile, t.endsWith('\n') ? t : t + '\n', 'utf8')
+    } catch { /* 写不进去就算了 */ }
+  }
 
   let uvOk = null
   const haveUv = async () => {
@@ -2579,11 +2600,11 @@ function reportMeta() {
   }
 
   /** 封面代理：浏览器不能直连 i0.hdslb.com（防盗链 403 + 等于把用户 IP 交出去）⇒ 宿主取回来再转发 */
-  const coverFor = async (bv) => {
+  const coverFor = async (bv, retried = false) => {
     if (!/^BV[0-9A-Za-z]{10}$/.test(bv)) return null
     try {
       const r = await fetch('https://api.bilibili.com/x/web-interface/view?bvid=' + bv, {
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(20000),
         headers: { 'user-agent': 'Mozilla/5.0', referer: 'https://www.bilibili.com/' },
       })
       if (!r.ok) return null
@@ -2591,14 +2612,19 @@ function reportMeta() {
       const pic = String(j && j.data && j.data.pic || '')
       if (!pic) return null
       const img = await fetch(pic, {
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(20000),
         headers: { 'user-agent': 'Mozilla/5.0', referer: 'https://www.bilibili.com/' },
       })
       if (!img.ok) return null
       const buf = Buffer.from(await img.arrayBuffer())
       const type = img.headers.get('content-type') || 'image/jpeg'
       return { buf, type }
-    } catch (error) { log('取封面失败：' + String(error && error.message || error)); return null }
+    } catch (error) {
+      const timeout = error && (error.name === 'TimeoutError' || error.name === 'AbortError')
+      // #206：封面超时（8s/10s 太紧）放宽到 20s，并且超时重试一次
+      if (!retried && timeout) return coverFor(bv, true)
+      log('取封面失败：' + String(error && error.message || error)); return null
+    }
   }
 
   const rotateLogIfBig = (limit = 2 * 1024 * 1024) => {

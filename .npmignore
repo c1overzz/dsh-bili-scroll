@@ -1,0 +1,3 @@
+# 本机 py_compile / 自检留下的字节码，不打进包
+__pycache__/
+*.pyc

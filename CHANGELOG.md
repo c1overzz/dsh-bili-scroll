@@ -1,3 +1,16 @@
+## 2.5.4 — 2026-12-01
+
+**改配置会让插件整行掉线：热重载时重复注册工具；「峰谷时段自动刷」开关随之保存不落地**（#206，感谢 @tangruiheng）
+
+- apply() 里注册的 13 个工具现在会收集注销器、挂进 `ctx.effect` 的清理：HMR 走「旧实例 dispose → 新实例 apply」时会先注销再注册，不会再抛 `tool "bili_run" is already registered` 把整行打成 failed。「峰谷时段自动刷」保存走同一条链（写 patch → 热重载），问题 2 随之消失。
+- 「重装主依赖」不再可能永久 busy：`lib/uvfetch.mjs` 的三处 fetch（取 sha / 列 PyPI 版本 / 下载）都加了超时，网络卡死时 `finally` 一定会复位 `installing`。
+- 封面超时 8s / 10s → 20s，并且超时重试一次。
+- `install.log` 统一补换行（以前出现过「…\bin\uv.exeuv 已就位：…」粘在一起）。
+
+（回归：新增 `test/hmr-tool-dispose.test.mjs` 与 `test/peak-valley-persist.test.mjs`；`node selfcheck.mjs` 通过。）
+
+---
+
 ## 2.5.3 — 2026-11-23
 
 **本地转写的 job 活不过一轮：跨轮取不回结果，转写子进程也被一起带走**（#201）
