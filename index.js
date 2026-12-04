@@ -31,6 +31,7 @@ import { McpClient } from './lib/mcp.mjs'
 import { verifyRecent, appendVerifyToReport } from './lib/verify.mjs'
 import { replaceSect } from './lib/report-sect.mjs'
 import { WINDOWS, stateDirOf, readJson, writeJson, ensureHomeFiles, ensureCharter, charterPath, inWindow, dayKey, seenDay } from './lib/state.mjs'
+import { markRoundLog, readRoundTail } from './lib/round-log.mjs'
 import { diagnoseRound } from './lib/diagnose.mjs'
 import { BASE_PROVIDERS, PROFILE_ONLY_PROVIDERS, providerState as modelProviderState, isStockTemplate, chooseModel } from './lib/model-select.mjs'
 import { loginStart, loginPoll, saveCredential, renderQrPng } from './lib/login.mjs'
@@ -1609,13 +1610,13 @@ function reportMeta() {
       } catch { /* 宁可没这段，也不能让这一轮挂掉 */ }
     }
 
-  const stubReportIfMissing = (code) => {
+  const stubReportIfMissing = (code, logMark) => {
     try {
       if (String(cfg.reportLevel || 'full') === 'off') return
       const f = join(outDir, `${dayKey()}.md`)
       if (existsSync(f)) return
       let tail = ''
-      try { tail = readFileSync(logFile, 'utf8').slice(-6000) } catch { /* 读不到就算了 */ }
+      try { tail = readRoundTail(logFile, logMark) } catch { /* 读不到就算了 */ }
       // ⚠️ diagnoseRound 是纯函数、自己不会抛；这里再包一层是"绝不因为诊断把人搞挂"
       let why = null
       try { why = diagnoseRound(tail) } catch (e) { log(`诊断失败（已兜住）：${e?.message ?? e}`) }
@@ -1801,13 +1802,14 @@ function reportMeta() {
         }
         dutyChild = null
       }
+    const logMark = markRoundLog(logFile)
     refreshCfg()          // ⭐ 设置页刚改过的值要立刻生效（config 是就地改的，快照会过期）
     const dsh = resolveDsh()
     // ⭐ 找不到 dsh 就别硬跑：以前会退化成裸 `dsh` ⇒ spawn 失败、只留 exit 1 + 一串乱码 ✗
     if (dsh.missing) {
       const msg = '这一轮没跑：找不到 dsh。' + dsh.hint
       log(msg)
-      try { stubReportIfMissing(1) } catch { /* 补不上也不影响这句话已经进日志 */ }
+      try { stubReportIfMissing(1, logMark) } catch { /* 补不上也不影响这句话已经进日志 */ }
       return { started: false, why, error: msg }
     }
     // ⭐ 跨宿主运行锁：拿到才跑（写不了锁时照常跑，函数内部已经 fail-open）
@@ -1885,7 +1887,7 @@ function reportMeta() {
         t.unref?.()
       } catch { /* 忽略 */ }
       finishWindowRound(code)     // ⭐ 2.5.2（#195）：必须在补占位报告之前判断"这一轮到底写没写"
-      stubReportIfMissing(code)   // ⭐ 没写报告就补一份占位 —— 别让使用者什么都看不到
+      stubReportIfMissing(code, logMark)   // ⭐ 没写报告就补一份占位 —— 别让使用者什么都看不到
       try { writeRoundNotesToReport() } catch { /* 写不进去也不能炸 */ }
     // ⭐ 2026-10-20：这一轮跑成了、并且使用者选了收藏夹 ⇒ 把挑中的存进去（后台做，别拖住收尾）
     if (code === 0 && Number(cfg.favFolderId) > 0) {
