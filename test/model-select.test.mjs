@@ -2,9 +2,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { providerState, chooseModel, isStockTemplate, FALLBACK_MODEL } from '../lib/model-select.mjs'
+import { providerState, chooseModel, isStockTemplate, patchHasProviderConfig, FALLBACK_MODEL } from '../lib/model-select.mjs'
 
-const envOf = (profile, stock = false) => ({ profile: () => profile, templateIsStock: () => stock })
+const envOf = (profile, stock = false, customProviders = false) => ({ profile: () => profile, templateIsStock: () => stock, templateHasCustomProviders: () => customProviders })
 const STOCK = envOf('bili-duty', true)        // 出厂的 bili-duty
 const EDITED = envOf('bili-duty', false)      // bundles 被改过的模板（#144）
 const CUSTOM = envOf('my-duty')               // 自建 profile（#175）
@@ -138,4 +138,24 @@ test('isStockTemplate：加了 bundle、少了 bundle、读不到都不算出厂
   assert.equal(isStockTemplate(pkg('@deepseek-ai/dsh-base')), false)
   assert.equal(isStockTemplate({}), false)
   assert.equal(isStockTemplate(null), false)
+})
+
+test('#211：bundles 出厂没变、但 cordis.patch.yml 里配了 providers ⇒ 未知 provider 算 maybe，不误报 likelyNoAdapter', () => {
+  const STOCK_WITH_PROVIDERS = envOf('bili-duty', true, true)
+  assert.equal(providerState('custom-gw', STOCK_WITH_PROVIDERS), 'maybe')
+  const m = chooseModel({ pin: pin('custom-gw', 'gw-model'), session: null }, STOCK_WITH_PROVIDERS)
+  assert.deepEqual(m, { provider: 'custom-gw', model: 'gw-model', source: 'plugin' })
+  assert.equal('likelyNoAdapter' in m, false)
+  // 真出厂、没有自定义 provider 仍是 no
+  assert.equal(providerState('custom-gw', STOCK), 'no')
+})
+
+test('#211：patchHasProviderConfig 只认 providers 段 / llm-pi-ai 配置，不把注释和无关文字当配置', () => {
+  assert.equal(patchHasProviderConfig('- id: llm-pi-ai\n  config:\n    providers:\n      gw:\n        baseURL: http://x\n'), true)
+  assert.equal(patchHasProviderConfig('    providers:\n      - name: gw\n'), true)
+  assert.equal(patchHasProviderConfig('- id: llm-pi-ai\n  config:\n    baseURL: http://x\n    models: [m1]\n'), true)
+  assert.equal(patchHasProviderConfig('# providers: 这里只是注释\n- id: tool-fs\n  disabled: true\n'), false)
+  assert.equal(patchHasProviderConfig('- id: llm-pi-ai\n  disabled: true\n'), false)
+  assert.equal(patchHasProviderConfig(''), false)
+  assert.equal(patchHasProviderConfig(null), false)
 })

@@ -1,3 +1,18 @@
+## 2.5.5 — 2026-12-28
+
+**桌面版（Electron）三连修 + 两个小修 + 两个社区 PR**（#209 #210 #211 #213 #216 #215 #204）
+
+- **#209 桌面版「现在跑一轮」spawn EINVAL**：`findDshCli` 现在直接认 `resources/app.asar` 内的 dsh CLI（DSH NEXT 的 `node_modules/@deepseek-ai/dsh/lib/bin.js` 与老桌面版的 `dsh/node_modules/...` 两种布局）；注意 Electron 把 `app.asar` 当目录（`statSync().isFile()` 为 false），不能拿 isFile 拦。PATH 兜底遇到 `.cmd/.bat` 不再尝试 shell:false 直接 spawn（必 EINVAL，走 shell 又是注入面），改为报 missing 并提示填 `dshBin`；探测信息也会写进 `duty.log`。
+- **#210 `ensureDutyProfile` 每次启动整目录覆盖**：改成「账本式」同步（`lib/duty-profile.mjs`）：没改过的文件随版本升级，用户改过的文件一个字不动、新版另存 `*.new`；用户往 `bili-duty` 加的 provider / bundles 不会再被冲掉。
+- **#211 `providerState` 误报 likelyNoAdapter**：bundles 还是出厂两项时也会看 `bili-duty/cordis.patch.yml`，发现 `providers:` / `llm-pi-ai` 配置就把未知 provider 当作 maybe，不再红框误报。
+- **#213**：值班轮白名单补上 `bili_weekly_hot`，「每周必看」固定配额不再永久失效。
+- **#216**：`reportLevel: off` 时提示词不再要求「报告里写一行因无字幕跳过 N 条」。
+- **社区 PR（已合入）**：#215 @bobbychina32747 —— 避免占位报告把上一轮的错误归因到本轮（按本轮日志文件的字节偏移只读本轮追加的那段，含截断/文件替换处理；关 #189）。#204 @meowdan —— 反代 / 域名 / 隧道访问时设置页不再被本机同源闸门全量 403（含 9 条测试，覆盖 #158/#178/#180/#181）。
+
+（回归：新增 `test/dsh-cli.test.mjs`、`test/duty-profile.test.mjs`、`test/round-log.test.mjs`、`test/same-origin.test.mjs`，`test/model-select.test.mjs` 补 #211；`node --test` 78 项 → 77 pass / 0 fail / 1 skip，`node selfcheck.mjs` 通过。）
+
+---
+
 ## 2.5.4 — 2026-12-01
 
 **改配置会让插件整行掉线：热重载时重复注册工具；「峰谷时段自动刷」开关随之保存不落地**（#206，感谢 @tangruiheng）

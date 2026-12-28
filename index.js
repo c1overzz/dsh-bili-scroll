@@ -23,7 +23,7 @@ const hostDeps = await loadHostDeps()
 const z = hostDeps.z
 const defineTool = hostDeps.defineTool
 import { spawn } from 'node:child_process'
-import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
@@ -31,12 +31,15 @@ import { McpClient } from './lib/mcp.mjs'
 import { verifyRecent, appendVerifyToReport } from './lib/verify.mjs'
 import { replaceSect } from './lib/report-sect.mjs'
 import { WINDOWS, stateDirOf, readJson, writeJson, ensureHomeFiles, ensureCharter, charterPath, inWindow, dayKey, seenDay } from './lib/state.mjs'
+import { markRoundLog, readRoundTail } from './lib/round-log.mjs'
 import { diagnoseRound } from './lib/diagnose.mjs'
-import { BASE_PROVIDERS, PROFILE_ONLY_PROVIDERS, providerState as modelProviderState, isStockTemplate, chooseModel } from './lib/model-select.mjs'
+import { BASE_PROVIDERS, PROFILE_ONLY_PROVIDERS, providerState as modelProviderState, isStockTemplate, chooseModel, patchHasProviderConfig } from './lib/model-select.mjs'
 import { loginStart, loginPoll, saveCredential, renderQrPng } from './lib/login.mjs'
 import { resolveUid } from './lib/uid.mjs'
 import { loadCred as dmCred, listSessions as dmList, fetchMsgs as dmFetch } from './lib/dm.mjs'
 import { ensureUv } from './lib/uvfetch.mjs'
+import { findDesktopAsarCli, isWindowsBatchShim } from './lib/dsh-cli.mjs'
+import { syncDutyProfile } from './lib/duty-profile.mjs'
 
 export const name = 'bili-scroll'
 // attachments / llm 故意**不**列进 inject：它们只在看图时才用 ctx.get 取，
@@ -1034,7 +1037,9 @@ function reportMeta() {
    *   桌面版（Electron）不是 npm -g 装的、`dsh` 也不在 PATH 上 ⇒ 老逻辑只猜三个固定位置，猜不到就让用户填 `dshBin` ✗
    *   ⇒ 现在从近到远挨个试，最后**在应用目录里做一次有界递归搜索**（只认 `dsh/lib/bin.js`，最多几千个目录就收手）。
    */
+  let dshProbeInfo = ''
   const findDshCli = () => {
+    dshProbeInfo = ''
     // ① 用户显式填的
     const explicit = String(cfg.dshBin || '').trim()
     if (explicit && existsSync(explicit)) return explicit
@@ -1056,6 +1061,10 @@ function reportMeta() {
     const roots = []
     if (process.resourcesPath) roots.push(process.resourcesPath)
     try { roots.push(join(dirname(process.execPath), 'resources')) } catch { /* 没有就算了 */ }
+    // ⭐ 2026-12-28（#209）：桌面版（Electron）把 dsh 打在 resources/app.asar 里 —— 不是真目录，
+    //    scanForDsh 只认真目录、翻不到；先按 asar 的两种布局直接找，找不到再走旧的真目录扫描。
+    const asarHit = findDesktopAsarCli(roots)
+    if (asarHit) return asarHit
     const tried = []
     for (const root of roots) {
       if (!root || tried.includes(root) || !existsSync(root)) continue
@@ -1063,6 +1072,9 @@ function reportMeta() {
       const hit = scanForDsh(root, 0, { n: 0 })
       if (hit) return hit
     }
+    dshProbeInfo = 'execPath=' + process.execPath
+      + ' resourcesPath=' + (process.resourcesPath || '(无)')
+      + ' 已试目录=' + (tried.length ? tried.join(' | ') : '(无)')
     return ''
   }
   // 有界递归：深度 ≤ 7、最多翻 4000 个目录（桌面版 resources 里目录不小，别再往上加了）
@@ -1142,17 +1154,25 @@ function reportMeta() {
     // ⭐ 但也不能一味"判死"：有些人的 PATH 里确实有 dsh（例如手动配过 PATH 的 npm 全局）
     //    ⇒ 保留**最后一招**：用 PATH 里那个试一次（日志说明白），失败时报告里也会写清原因 ✓
     const hint = '已经把常见位置和应用目录都翻过一遍了。可以手动把「dsh 路径」填成 <应用目录>/…/@deepseek-ai/dsh/lib/bin.js，或改用 npm 装的 dsh'
+    const diag = dshProbeInfo ? '（探测信息：' + dshProbeInfo + '）' : ''
     if (!hasDshOnPath()) {
-      log('⚠️ 找不到 dsh（常见位置、应用目录、PATH 里都没有）⇒ ' + hint)
+      log('⚠️ 找不到 dsh（常见位置、应用目录、PATH 里都没有）⇒ ' + hint + diag)
       return { missing: true, hint }
     }
     // ⭐ 安全加固：在 PATH 里解析成绝对路径再用（shell:false）—— 绝不 shell:true 拼字符串 ✗
-    const onPath = findOnPath(process.platform === 'win32' ? ['dsh.cmd', 'dsh.exe', 'dsh.bat', 'dsh'] : ['dsh'])
+    const onPath = findOnPath(process.platform === 'win32' ? ['dsh.exe', 'dsh.cmd', 'dsh.bat', 'dsh'] : ['dsh'])
     if (onPath) {
+      // ⭐ 2026-12-28（#209）：Windows 下 .cmd/.bat 不经 shell 直接 spawn 会 EINVAL；
+      //    走 cmd.exe /c 又等于把长提示词交给 shell 解析（注入面）⇒ 宁可报 missing 让用户填 dshBin。
+      if (isWindowsBatchShim(onPath)) {
+        const why = 'PATH 里只找到 ' + onPath + ' —— Windows 的 .cmd/.bat 不能不经 shell 直接跑，为安全起见不执行它。' + hint
+        log('⚠️ ' + why + diag)
+        return { missing: true, hint: why }
+      }
       log('⚠️ 没在常见位置找到 dsh，改用 PATH 里那份（绝对路径、不经 shell）：' + onPath)
       return { command: onPath, args: [], shell: false, fallback: true, hint }
     }
-    log('⚠️ 找不到 dsh（常见位置、应用目录、PATH 里都没有）⇒ ' + hint)
+    log('⚠️ 找不到 dsh（常见位置、应用目录、PATH 里都没有）⇒ ' + hint + diag)
     return { missing: true, hint }
   }
 
@@ -1306,7 +1326,7 @@ function reportMeta() {
           ? '开着，而且装好了（没字幕的视频用家里那份 asr.py 转，命令见章程）'
           : '**开着、但依赖没装好** ⇒ 这一轮没字幕的视频只能跳过')
         : '关着（没字幕的视频就跳过）'}；`
-      + `⭐ 不管哪种情况，**报告里都要写一行「因无字幕跳过 N 条」**（N=0 也写）—— 别让它悄悄少几条。`
+      + (cfg.reportLevel === 'off' ? '' : `⭐ 不管哪种情况，**报告里都要写一行「因无字幕跳过 N 条」**（N=0 也写）—— 别让它悄悄少几条。`)
       + `判重表 = ${join(stateDir, 'seen.md')}（**就是这个绝对路径**，别写到家目录 ~、也别写到别处）；`
       + `⚠️ 它读不出来或写不进去，**必须在报告里明说** —— 那一轮宁可不发评论，也别当成"没有记录"重发一遍。`
       + `⭐ 另外把这一轮**看过的每一条视频（挑中的和跳过的都算）**追加进归档：${join(digestDir, `${dayKey().slice(0, 7)}.md`)}`
@@ -1379,7 +1399,7 @@ function reportMeta() {
    *    要读全就手工改这个列表（或者直接跑 mcp_server.py，不设这个变量 = 全放）。
    */
   const mcpWhitelist = () => {
-    const list = ['bili_search', 'bili_subtitle', 'bili_comments', 'bili_video_info',
+    const list = ['bili_search', 'bili_subtitle', 'bili_comments', 'bili_video_info', 'bili_weekly_hot',
       'bili_cover', 'bili_frames', 'bili_danmaku', 'bili_recommend']  // 看封面 / 画面帧 / 弹幕：只读，不需要额外的闸
     // ⭐⭐ 2.0.5（issue #96 安全加固）：值班轮改成最小权限 profile（没有 fs / shell / web）⇒
     //    写日报 / 判重表 / 归档、以及无字幕转写，全走这几只**固定路径的窄口工具** ✓
@@ -1404,14 +1424,23 @@ function reportMeta() {
   //    · 铺不上就明确退回 headless，并在日志里说清"这一轮不是最小权限"（失败要出声）
   let dutyProfileState = 'unknown'   // ok / missing / failed
   const dutyProfileDir = join(dirname(stateDir), 'profiles', 'bili-duty')
+  const dutyProfileLedger = join(stateDir, 'duty-profile.shipped.json')
   const ensureDutyProfile = () => {
     try {
       const src = join(pluginDir, 'profile-template', 'bili-duty')
       if (!existsSync(src)) { dutyProfileState = 'missing'; return false }
-      mkdirSync(dirname(dutyProfileDir), { recursive: true })
-      // 每次启动都覆盖（模板很小；这是安全边界，用户改它也会被覆盖）
-      cpSync(src, dutyProfileDir, { recursive: true, force: true })
+      // ⭐ 2026-12-28（#210）：以前每次启动 cpSync 整目录覆盖 ⇒ 用户往 bili-duty 里加的 provider/bundles 全没了。
+      //    现在按账本同步：没改过的文件随版本升级，改过的文件一个字不动、新版另存 .new（见 lib/duty-profile.mjs）。
+      const res = syncDutyProfile(src, dutyProfileDir, dutyProfileLedger, log)
       dutyProfileState = existsSync(join(dutyProfileDir, 'cordis.patch.yml')) ? 'ok' : 'failed'
+      if (dutyProfileState === 'failed' && res.errors?.length) {
+        const why = res.errors.join('；')
+        log('⚠️ 最小权限 profile 铺不上：' + why)
+        log('   目标目录：' + dutyProfileDir)
+        log('   常见原因：杀软或 OneDrive 正在占用、盘符长路径、目标被别的进程锁住')
+        log('   ⚠️ 这一轮只能用 headless（权限更大：能看到文件系统）—— 修好后重启 dsh 就回到最小权限')
+        startupNotes.push('⚠️ 最小权限 profile 没铺上，这一轮退回了 headless（权限更大）：' + why)
+      }
       return dutyProfileState === 'ok'
     } catch (e) {
         dutyProfileState = 'failed'
@@ -1466,6 +1495,11 @@ function reportMeta() {
     profile: effectiveProfile,
     // 读铺好的那份，不读插件里的模板：`dsh plugin --profile bili-duty add` 改的是这份，这一轮用的也是这份
     templateIsStock: () => isStockTemplate(readJson(join(dutyProfileDir, 'package.json'), null)),
+    // ⭐ 2026-12-28（#211）：bundles 还是出厂两项，但 cordis.patch.yml 里可能加了 providers 配置
+    //    （如内置 llm-pi-ai 的 OpenAI 兼容端点）⇒ 那种情况不能把未知 provider 判成没有驱动。
+    templateHasCustomProviders: () => {
+      try { return patchHasProviderConfig(readFileSync(join(dutyProfileDir, 'cordis.patch.yml'), 'utf8')) } catch { return false }
+    },
   }
   /** 三态和两条选择路径的规矩见 lib/model-select.mjs */
   const providerState = (p) => modelProviderState(p, modelEnv)
@@ -1624,13 +1658,13 @@ function reportMeta() {
       } catch { /* 宁可没这段，也不能让这一轮挂掉 */ }
     }
 
-  const stubReportIfMissing = (code) => {
+  const stubReportIfMissing = (code, logMark) => {
     try {
       if (String(cfg.reportLevel || 'full') === 'off') return
       const f = join(outDir, `${dayKey()}.md`)
       if (existsSync(f)) return
       let tail = ''
-      try { tail = readFileSync(logFile, 'utf8').slice(-6000) } catch { /* 读不到就算了 */ }
+      try { tail = readRoundTail(logFile, logMark) } catch { /* 读不到就算了 */ }
       // ⚠️ diagnoseRound 是纯函数、自己不会抛；这里再包一层是"绝不因为诊断把人搞挂"
       let why = null
       try { why = diagnoseRound(tail) } catch (e) { log(`诊断失败（已兜住）：${e?.message ?? e}`) }
@@ -1816,13 +1850,14 @@ function reportMeta() {
         }
         dutyChild = null
       }
+    const logMark = markRoundLog(logFile)
     refreshCfg()          // ⭐ 设置页刚改过的值要立刻生效（config 是就地改的，快照会过期）
     const dsh = resolveDsh()
     // ⭐ 找不到 dsh 就别硬跑：以前会退化成裸 `dsh` ⇒ spawn 失败、只留 exit 1 + 一串乱码 ✗
     if (dsh.missing) {
       const msg = '这一轮没跑：找不到 dsh。' + dsh.hint
       log(msg)
-      try { stubReportIfMissing(1) } catch { /* 补不上也不影响这句话已经进日志 */ }
+      try { stubReportIfMissing(1, logMark) } catch { /* 补不上也不影响这句话已经进日志 */ }
       return { started: false, why, error: msg }
     }
     // ⭐ 跨宿主运行锁：拿到才跑（写不了锁时照常跑，函数内部已经 fail-open）
@@ -1900,7 +1935,7 @@ function reportMeta() {
         t.unref?.()
       } catch { /* 忽略 */ }
       finishWindowRound(code)     // ⭐ 2.5.2（#195）：必须在补占位报告之前判断"这一轮到底写没写"
-      stubReportIfMissing(code)   // ⭐ 没写报告就补一份占位 —— 别让使用者什么都看不到
+      stubReportIfMissing(code, logMark)   // ⭐ 没写报告就补一份占位 —— 别让使用者什么都看不到
       try { writeRoundNotesToReport() } catch { /* 写不进去也不能炸 */ }
     // ⭐ 2026-10-20：这一轮跑成了、并且使用者选了收藏夹 ⇒ 把挑中的存进去（后台做，别拖住收尾）
     if (code === 0 && Number(cfg.favFolderId) > 0) {
@@ -3419,11 +3454,17 @@ function reportMeta() {
     return sendJson(res, 404, { ok: false, error: `unknown ${req.method} ${path}` })
   }
 
+  // 这里的职责只剩「挡住浏览器里别的网页」—— 真鉴权是上面的信任栅栏（cookie/token）✓
+  // ⭐（issue #158 / #178 / #180 / #181）**不再要求 Host 是回环地址**：
+  //    经反代 / 域名 / 隧道访问时，上游看到的 Host 是域名（或被反代改写的地址），旧判据直接 return false，
+  //    于是设置页每个请求都 403「只接受本机同源请求」，前端轮询失败累加后显示
+  //    「读不到插件配置（已经试了 N 次）」—— 把排查方向带到「版本旧 / 没重启」，其实与之无关 ✗
   const sameOriginOk = (req) => {
     try {
       const host = String(req.headers.host || '')
       if (!host) return true   // 没有 Host 头 = 不是浏览器/不是外来的 HTTP 请求
-      if (!/^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(host)) return false
+      const hostAuthority = String(host).toLowerCase()
+      const loopbackHost = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(host)
       const pick = String(req.headers.origin || req.headers.referer || '')
       if (!pick) return true   // 不是浏览器发的（本机脚本/宿主内部）
       try {
@@ -3431,11 +3472,14 @@ function reportMeta() {
         // ⭐ 2.0.5（采纳 PR #94）：**端口也要比** —— 只比 hostname 的话，
         //    本机上另一个端口的页面（dev server / Jupyter / 有 XSS 的本地页）也能驱动这些写接口 ✗
         const originAuthority = String(u.host || '').toLowerCase()
-        const hostAuthority = String(host).toLowerCase()
         if (originAuthority && originAuthority === hostAuthority) return true
         const defaultPort = u.protocol === 'https:' ? '443' : '80'
         const withPort = (u.hostname + ':' + (u.port || defaultPort)).toLowerCase()
-        return withPort === hostAuthority
+        if (withPort === hostAuthority) return true
+        // 反代把上游 Host 改写成回环、Origin/Referer 却还是外部地址（fnOS 网关会删 Origin、留 Referer）：
+        // 浏览器里别的网页不可能让 Host 变成回环（Host 由浏览器按 URL 填，页面改不了）⇒
+        // 这种请求只可能来自反代链路，信任栅栏（cookie/token 已验过）放行了就放行 ✓
+        return loopbackHost && getConnection() !== null
       } catch { return false }
     } catch { return false }
   }
