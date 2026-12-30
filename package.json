@@ -65,6 +65,25 @@
     }
   },
   "dsh": {
+    "dataDirsVersion": 2,
+    "dataDirs": [
+      {
+        "id": "bili-duty-data",
+        "root": "dshHome",
+        "path": "bili-duty",
+        "role": "config",
+        "label": {
+          "zh": "B站值守配置与已读记录",
+          "en": "Bili-Duty config & seen history"
+        },
+        "exclude": [
+          "bili_credential.json",
+          "*credential*",
+          "duty.log",
+          "*.tmp*"
+        ]
+      }
+    ],
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
